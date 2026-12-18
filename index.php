@@ -104,6 +104,23 @@ function delete_tree(&$m, $id) {
     }
 }
 
+// "Home / A / B" type path label (search results ke liye)
+function path_label($meta, $parent) {
+    $parts = [];
+    $g = 0;
+    while ($parent !== '' && isset($meta[$parent]) && $g++ < 50) {
+        array_unshift($parts, $meta[$parent]['name']);
+        $parent = $meta[$parent]['parent'];
+    }
+    return 'Home' . ($parts ? ' / ' . implode(' / ', $parts) : '');
+}
+
+function ids_from_post() {
+    $ids = json_decode($_POST['ids'] ?? '[]', true);
+    if (!is_array($ids)) return [];
+    return array_values(array_filter($ids, 'is_string'));
+}
+
 // file serve (Range support => video seek/stream chalega)
 function serve_file($it, $download) {
     $path = FILES_DIR . '/' . $it['id'];
@@ -164,6 +181,7 @@ function serve_file($it, $download) {
 
 /* ---------- actions ---------- */
 $a = $_GET['a'] ?? '';
+$isPost = $_SERVER['REQUEST_METHOD'] === 'POST';
 
 if ($a === 'view' || $a === 'download') {
     $m = meta_read();
@@ -172,7 +190,7 @@ if ($a === 'view' || $a === 'download') {
     serve_file($m[$id], $a === 'download');
 }
 
-if ($a === 'upload' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+if ($a === 'upload' && $isPost) {
     $uid = $_POST['uid'] ?? '';
     if (!preg_match('/^[a-f0-9]{16,32}$/', $uid)) json_out(['ok' => false, 'error' => 'bad uid'], 400);
     $offset = (int)($_POST['offset'] ?? 0);
@@ -219,21 +237,29 @@ if ($a === 'upload' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     json_out(['ok' => true, 'done' => true, 'id' => $id]);
 }
 
-if ($a === 'mkdir' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+if ($a === 'mkdir' && $isPost) {
     $name = clean_name($_POST['name'] ?? '');
     $parent = $_POST['parent'] ?? '';
+    $ensure = !empty($_POST['ensure']); // folder upload: same naam ka folder ho to wahi use karo
     if ($name === '') json_out(['ok' => false, 'error' => 'Naam daalo'], 400);
-    $err = meta_update(function (&$mm) use ($name, $parent) {
-        if ($parent !== '' && (!isset($mm[$parent]) || $mm[$parent]['type'] !== 'folder')) return 'Parent folder nahi mila';
+    $res = meta_update(function (&$mm) use ($name, $parent, $ensure) {
+        if ($parent !== '' && (!isset($mm[$parent]) || $mm[$parent]['type'] !== 'folder')) {
+            return ['err' => 'Parent folder nahi mila'];
+        }
+        if ($ensure) {
+            foreach ($mm as $it) {
+                if ($it['type'] === 'folder' && $it['parent'] === $parent && $it['name'] === $name) return ['id' => $it['id']];
+            }
+        }
         $id = bin2hex(random_bytes(8));
         $mm[$id] = ['id' => $id, 'type' => 'folder', 'name' => $name, 'parent' => $parent,
                     'size' => 0, 'mime' => '', 'created' => time()];
-        return '';
+        return ['id' => $id];
     });
-    json_out($err ? ['ok' => false, 'error' => $err] : ['ok' => true], $err ? 400 : 200);
+    isset($res['err']) ? json_out(['ok' => false, 'error' => $res['err']], 400) : json_out(['ok' => true, 'id' => $res['id']]);
 }
 
-if ($a === 'rename' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+if ($a === 'rename' && $isPost) {
     $id = $_POST['id'] ?? '';
     $name = clean_name($_POST['name'] ?? '');
     if ($name === '') json_out(['ok' => false, 'error' => 'Naam daalo'], 400);
@@ -246,16 +272,54 @@ if ($a === 'rename' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     json_out(['ok' => true]);
 }
 
-if ($a === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    $id = $_POST['id'] ?? '';
-    meta_update(function (&$mm) use ($id) { delete_tree($mm, $id); });
+if ($a === 'delete' && $isPost) {
+    $ids = ids_from_post();
+    meta_update(function (&$mm) use ($ids) {
+        foreach ($ids as $id) delete_tree($mm, $id);
+    });
     json_out(['ok' => true]);
+}
+
+// files/folders ko ek folder se dusre me move karo (sirf meta.json badalta hai, disk par kuch nahi hilta)
+if ($a === 'move' && $isPost) {
+    $ids = ids_from_post();
+    $dest = $_POST['dest'] ?? '';
+    $err = meta_update(function (&$mm) use ($ids, $dest) {
+        if ($dest !== '' && (!isset($mm[$dest]) || $mm[$dest]['type'] !== 'folder')) return 'Destination folder nahi mila';
+        foreach ($ids as $id) {
+            if (!isset($mm[$id]) || $mm[$id]['type'] !== 'folder') continue;
+            $p = $dest;
+            $g = 0;
+            while ($p !== '' && $g++ < 100) {
+                if ($p === $id) return 'Folder ko apne hi andar move nahi kar sakte';
+                $p = $mm[$p]['parent'] ?? '';
+            }
+        }
+        foreach ($ids as $id) {
+            if (isset($mm[$id])) $mm[$id]['parent'] = $dest;
+        }
+        return '';
+    });
+    $err ? json_out(['ok' => false, 'error' => $err], 400) : json_out(['ok' => true]);
 }
 
 /* ---------- page ---------- */
 $meta = meta_read();
 $cur = $_GET['f'] ?? '';
 if ($cur !== '' && (!isset($meta[$cur]) || $meta[$cur]['type'] !== 'folder')) $cur = '';
+$q = trim((string)($_GET['q'] ?? ''));
+$s = in_array($_GET['s'] ?? '', ['name', 'size', 'date'], true) ? $_GET['s'] : 'name';
+$desc = ($_GET['d'] ?? '') === 'desc';
+
+function url_with($over) {
+    global $cur, $s, $desc, $q;
+    $p = array_merge(['f' => $cur, 's' => $s, 'd' => $desc ? 'desc' : 'asc', 'q' => $q], $over);
+    if (($p['f'] ?? '') === '') unset($p['f']);
+    if (($p['s'] ?? '') === 'name') unset($p['s']);
+    if (($p['d'] ?? '') === 'asc') unset($p['d']);
+    if (($p['q'] ?? '') === '') unset($p['q']);
+    return '?' . http_build_query($p);
+}
 
 // breadcrumb
 $crumbs = [];
@@ -266,13 +330,32 @@ while ($p !== '' && isset($meta[$p]) && $guard++ < 50) {
     $p = $meta[$p]['parent'];
 }
 
-// current folder ke items (folders pehle)
-$items = array_filter($meta, function ($it) use ($cur) { return $it['parent'] === $cur; });
-usort($items, function ($x, $y) {
-    if ($x['type'] !== $y['type']) return $x['type'] === 'folder' ? -1 : 1;
-    return strcasecmp($x['name'], $y['name']);
+// items: search ho to poore drive me, warna current folder me
+if ($q !== '') {
+    $items = array_filter($meta, function ($it) use ($q) { return stripos($it['name'], $q) !== false; });
+} else {
+    $items = array_filter($meta, function ($it) use ($cur) { return $it['parent'] === $cur; });
+}
+usort($items, function ($x, $y) use ($s, $desc) {
+    if ($x['type'] !== $y['type']) return $x['type'] === 'folder' ? -1 : 1; // folders hamesha pehle
+    if ($s === 'size') $c = $x['size'] <=> $y['size'];
+    elseif ($s === 'date') $c = $x['created'] <=> $y['created'];
+    else $c = strcasecmp($x['name'], $y['name']);
+    if ($c === 0) $c = strcasecmp($x['name'], $y['name']);
+    return $desc ? -$c : $c;
 });
 $totalSize = array_sum(array_column($meta, 'size'));
+
+$allFolders = [];
+foreach ($meta as $it) {
+    if ($it['type'] === 'folder') $allFolders[] = ['id' => $it['id'], 'name' => $it['name'], 'parent' => $it['parent']];
+}
+
+$sortOpts = [
+    ['Name A → Z', 'name', 'asc'], ['Name Z → A', 'name', 'desc'],
+    ['Newest first', 'date', 'desc'], ['Oldest first', 'date', 'asc'],
+    ['Largest first', 'size', 'desc'], ['Smallest first', 'size', 'asc'],
+];
 ?>
 <!DOCTYPE html>
 <html lang="hi">
@@ -283,51 +366,86 @@ $totalSize = array_sum(array_column($meta, 'size'));
 <style>
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f7f9;color:#1f2430}
-header{background:#fff;border-bottom:1px solid #e3e6ec;padding:12px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header h1{font-size:18px;margin:0 12px 0 0}
+header{background:#fff;border-bottom:1px solid #e3e6ec;padding:12px 20px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header h1{font-size:18px;margin:0 10px 0 0}
 .sp{flex:1}
-.btn{border:1px solid #cfd5df;background:#fff;color:#1f2430;padding:8px 14px;border-radius:8px;font-size:14px;cursor:pointer}
+.btn{border:1px solid #cfd5df;background:#fff;color:#1f2430;padding:8px 14px;border-radius:8px;font-size:14px;cursor:pointer;text-decoration:none;display:inline-block}
 .btn:hover{background:#eef1f6}
 .btn.pri{background:#2563eb;border-color:#2563eb;color:#fff}
 .btn.pri:hover{background:#1d4fd0}
+.btn.danger{color:#b91c1c}
+.btn.sm{padding:5px 10px;font-size:13px}
+input[type=search],select{border:1px solid #cfd5df;border-radius:8px;padding:8px 10px;font-size:14px;background:#fff}
+input[type=search]{width:180px}
 main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
-.crumbs{font-size:14px;margin-bottom:14px;color:#5b6475}
-.crumbs a{color:#2563eb;text-decoration:none}
+.crumbs{font-size:14px;margin-bottom:12px;color:#5b6475}
+.crumbs a{color:#2563eb;text-decoration:none;padding:2px 4px;border-radius:5px}
 .crumbs a:hover{text-decoration:underline}
-.stat{font-size:12px;color:#7a8396;margin-bottom:12px}
+.over{outline:2px dashed #2563eb;background:#dbe7ff !important}
+.bar2{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+.stat{font-size:12px;color:#7a8396}
+#selbar{display:none;position:sticky;top:0;z-index:20;background:#1f2430;color:#fff;border-radius:10px;padding:8px 12px;margin-bottom:12px;align-items:center;gap:8px;flex-wrap:wrap}
+#selbar .btn{background:#2d3444;border-color:#3b4458;color:#fff}
+#selbar .btn:hover{background:#3b4458}
+#selbar .btn.danger{color:#fca5a5}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
-.card{background:#fff;border:1px solid #e3e6ec;border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
-.thumb{height:110px;display:flex;align-items:center;justify-content:center;background:#f0f2f6;font-size:44px;cursor:pointer;overflow:hidden;text-decoration:none;color:inherit}
-.thumb img{width:100%;height:100%;object-fit:cover}
-.info{padding:8px 10px;font-size:13px}
+.card{position:relative;background:#fff;border:1px solid #e3e6ec;border-radius:12px;overflow:hidden;display:flex;flex-direction:column}
+.card.picked{border-color:#2563eb;box-shadow:0 0 0 2px #2563eb55}
+.card .sel{position:absolute;top:8px;left:8px;width:18px;height:18px;z-index:2;cursor:pointer;opacity:.0}
+.card:hover .sel,.card.picked .sel,body.selmode .card .sel{opacity:1}
+.thumb{position:relative;height:110px;display:flex;align-items:center;justify-content:center;background:#f0f2f6;font-size:44px;cursor:pointer;overflow:hidden;text-decoration:none;color:inherit}
+.thumb img,.thumb video{width:100%;height:100%;object-fit:cover;pointer-events:none}
+.thumb.v::after{content:"▶";position:absolute;right:8px;bottom:8px;width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;padding-left:2px}
+.info{padding:8px 10px;font-size:13px;min-width:0;flex:1}
 .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.sub{color:#7a8396;font-size:12px;margin-top:2px}
+.sub{color:#7a8396;font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .acts{display:flex;gap:4px;padding:0 8px 8px}
 .acts a,.acts button{flex:1;font-size:12px;padding:5px 0;border:1px solid #e3e6ec;border-radius:6px;background:#fff;color:#1f2430;text-decoration:none;text-align:center;cursor:pointer}
 .acts a:hover,.acts button:hover{background:#eef1f6}
 .acts .del:hover{background:#fee2e2;border-color:#fca5a5}
+/* list view */
+.grid.list{grid-template-columns:1fr;gap:8px}
+.grid.list .card{flex-direction:row;align-items:center}
+.grid.list .thumb{width:64px;height:56px;flex:none;font-size:26px}
+.grid.list .info{padding:6px 12px}
+.grid.list .acts{padding:0 10px 0 0;width:210px;flex:none}
+.grid.list .card .sel{top:50%;transform:translateY(-50%);left:6px}
 .empty{text-align:center;color:#7a8396;padding:60px 0}
 #drop{display:none;position:fixed;inset:0;background:rgba(37,99,235,.12);border:3px dashed #2563eb;z-index:50;align-items:center;justify-content:center;font-size:24px;color:#1d4fd0;pointer-events:none}
 /* upload panel */
-#up{position:fixed;right:16px;bottom:16px;width:360px;max-width:calc(100vw - 32px);background:#fff;border:1px solid #cfd5df;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.15);display:none;z-index:60}
+#up{position:fixed;right:16px;bottom:16px;width:380px;max-width:calc(100vw - 32px);background:#fff;border:1px solid #cfd5df;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.15);display:none;z-index:60}
 #up .hd{padding:10px 14px;border-bottom:1px solid #e3e6ec;font-weight:600;font-size:14px;display:flex;justify-content:space-between}
-#up .bd{padding:10px 14px;max-height:260px;overflow:auto}
+#up .bd{padding:10px 14px;max-height:280px;overflow:auto}
 .bar{height:8px;background:#e5e9f0;border-radius:99px;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:#2563eb;transition:width .15s}
 .bar.ok i{background:#16a34a}.bar.err i{background:#dc2626}
 .row{margin:8px 0;font-size:12px}
 .row .t{display:flex;justify-content:space-between;gap:8px;margin-bottom:3px}
 .row .t span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#overall{font-size:13px;margin-bottom:6px}
+#overall{font-size:13px;margin-bottom:2px}
+#eta{font-size:12px;color:#5b6475;margin-bottom:6px}
 /* preview modal */
-#modal{display:none;position:fixed;inset:0;background:rgba(10,12,18,.88);z-index:100;flex-direction:column}
+#modal{display:none;position:fixed;inset:0;background:rgba(10,12,18,.9);z-index:100;flex-direction:column}
 #modal .top{display:flex;align-items:center;gap:10px;padding:10px 16px;color:#fff}
 #modal .top b{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #modal .top a,#modal .top button{color:#fff;border:1px solid #ffffff55;background:transparent;border-radius:8px;padding:6px 12px;text-decoration:none;cursor:pointer;font-size:14px}
-#stage{flex:1;display:flex;align-items:center;justify-content:center;padding:0 16px 16px;min-height:0}
+#stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 64px 16px;min-height:0}
 #stage img,#stage video{max-width:100%;max-height:100%;border-radius:6px}
 #stage iframe{width:100%;height:100%;border:0;background:#fff;border-radius:6px}
 #stage audio{width:min(600px,100%)}
+.nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:64px;border:0;border-radius:10px;background:#ffffff22;color:#fff;font-size:28px;cursor:pointer}
+.nav:hover{background:#ffffff44}
+#prev{left:8px}#next{right:8px}
+#cnt{color:#ffffffaa;font-size:13px}
+/* move modal */
+#mv{display:none;position:fixed;inset:0;background:rgba(10,12,18,.5);z-index:110;align-items:center;justify-content:center}
+#mv .box{background:#fff;border-radius:12px;width:420px;max-width:calc(100vw - 32px);max-height:80vh;display:flex;flex-direction:column}
+#mv .hd{padding:12px 16px;border-bottom:1px solid #e3e6ec;font-weight:600}
+#mv .lst{overflow:auto;padding:6px}
+#mv .lst button{display:block;width:100%;text-align:left;border:0;background:none;padding:9px 12px;border-radius:8px;font-size:14px;cursor:pointer}
+#mv .lst button:hover{background:#eef1f6}
+#mv .ft{padding:10px 16px;border-top:1px solid #e3e6ec;text-align:right}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2430;color:#fff;padding:9px 16px;border-radius:8px;font-size:14px;display:none;z-index:200}
 </style>
 </head>
 <body>
@@ -336,49 +454,88 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
     <h1>📂 Mini Drive</h1>
     <button class="btn" onclick="newFolder()">＋ New Folder</button>
     <button class="btn pri" onclick="document.getElementById('pick').click()">⬆ Upload Files</button>
+    <button class="btn" onclick="document.getElementById('pickdir').click()">⬆ Upload Folder</button>
     <input type="file" id="pick" multiple hidden>
+    <input type="file" id="pickdir" webkitdirectory multiple hidden>
     <span class="sp"></span>
-    <span style="font-size:12px;color:#7a8396">Total used: <?= h(human_size($totalSize)) ?></span>
+    <form method="get" style="display:flex;gap:6px">
+        <input type="search" name="q" value="<?= h($q) ?>" placeholder="Search files…">
+        <button class="btn" type="submit">🔍</button>
+    </form>
 </header>
 
 <main>
     <div class="crumbs">
-        <a href="?">🏠 Home</a>
-        <?php foreach ($crumbs as $c): ?>
-            / <a href="?f=<?= h($c['id']) ?>"><?= h($c['name']) ?></a>
-        <?php endforeach; ?>
+        <?php if ($q !== ''): ?>
+            <a href="<?= h(url_with(['q' => ''])) ?>">🏠 Home</a> / Search: <b><?= h($q) ?></b> (<?= count($items) ?> mila)
+        <?php else: ?>
+            <a href="<?= h(url_with(['f' => ''])) ?>" data-drop="">🏠 Home</a>
+            <?php foreach ($crumbs as $c): ?>
+                / <a href="<?= h(url_with(['f' => $c['id']])) ?>" data-drop="<?= h($c['id']) ?>"><?= h($c['name']) ?></a>
+            <?php endforeach; ?>
+        <?php endif; ?>
+    </div>
+
+    <div class="bar2">
+        <select onchange="location=this.value" title="Sort">
+            <?php foreach ($sortOpts as $o): ?>
+                <option value="<?= h(url_with(['s' => $o[1], 'd' => $o[2]])) ?>" <?= ($s === $o[1] && $desc === ($o[2] === 'desc')) ? 'selected' : '' ?>><?= h($o[0]) ?></option>
+            <?php endforeach; ?>
+        </select>
+        <button class="btn sm" id="viewbtn" onclick="toggleView()">☰ List view</button>
+        <button class="btn sm" onclick="selAll()">☑ Select all</button>
+        <span class="sp"></span>
+        <span class="stat">Total used: <?= h(human_size($totalSize)) ?></span>
+    </div>
+
+    <div id="selbar">
+        <b id="selcnt">0 selected</b>
+        <button class="btn sm" onclick="moveSelected()">↪ Move</button>
+        <button class="btn sm" onclick="dlSelected()">⬇ Download</button>
+        <button class="btn sm danger" onclick="delSelected()">🗑 Delete</button>
+        <span class="sp"></span>
+        <button class="btn sm" onclick="clearSel()">✕ Clear</button>
     </div>
 
     <?php if (!$items): ?>
-        <div class="empty">Yeh folder khali hai.<br>Files yahan drag &amp; drop karo ya "Upload Files" dabao.</div>
+        <div class="empty"><?= $q !== '' ? 'Kuch nahi mila.' : 'Yeh folder khali hai.<br>Files ya folders yahan drag &amp; drop karo, ya "Upload" dabao.' ?></div>
     <?php else: ?>
-    <div class="grid">
+    <div class="grid" id="grid">
     <?php foreach ($items as $it):
         $isF = $it['type'] === 'folder';
-        $kind = $isF ? 'folder' : kind_of(get_mime($it['name']));
+        $mime = $isF ? '' : get_mime($it['name']);
+        $kind = $isF ? 'folder' : kind_of($mime);
         $icons = ['folder' => '📁', 'image' => '🖼️', 'video' => '🎬', 'audio' => '🎵', 'pdf' => '📕', 'text' => '📄', 'other' => '📦'];
         $viewUrl = '?a=view&id=' . $it['id'];
         $dlUrl = '?a=download&id=' . $it['id'];
     ?>
-        <div class="card">
+        <div class="card" draggable="true" data-id="<?= h($it['id']) ?>" data-folder="<?= $isF ? 1 : 0 ?>" <?= $isF ? 'data-drop="' . h($it['id']) . '"' : '' ?>>
+            <input type="checkbox" class="sel" onchange="selChanged()" title="Select">
             <?php if ($isF): ?>
-                <a class="thumb" href="?f=<?= h($it['id']) ?>"><?= $icons['folder'] ?></a>
+                <a class="thumb" draggable="false" href="<?= h(url_with(['f' => $it['id'], 'q' => ''])) ?>"><?= $icons['folder'] ?></a>
             <?php else: ?>
-                <div class="thumb" <?= $kind !== 'other' ? 'onclick="preview(this)"' : '' ?>
-                     data-kind="<?= h($kind) ?>" data-src="<?= h($viewUrl) ?>" data-dl="<?= h($dlUrl) ?>" data-name="<?= h($it['name']) ?>">
+                <div class="thumb <?= $kind === 'video' ? 'v' : '' ?>" <?= $kind !== 'other' ? 'onclick="preview(this)"' : '' ?>
+                     data-id="<?= h($it['id']) ?>" data-kind="<?= h($kind) ?>" data-src="<?= h($viewUrl) ?>" data-dl="<?= h($dlUrl) ?>" data-name="<?= h($it['name']) ?>">
                     <?php if ($kind === 'image'): ?>
-                        <img src="<?= h($viewUrl) ?>" loading="lazy" alt="">
+                        <img src="<?= h($viewUrl) ?>" loading="lazy" alt="" draggable="false">
+                    <?php elseif ($kind === 'video'): ?>
+                        <video src="<?= h($viewUrl) ?>#t=0.5" preload="metadata" muted playsinline draggable="false" onerror="this.replaceWith(document.createTextNode('🎬'))"></video>
                     <?php else: echo $icons[$kind]; endif; ?>
                 </div>
             <?php endif; ?>
             <div class="info">
                 <div class="nm" title="<?= h($it['name']) ?>"><?= h($it['name']) ?></div>
-                <div class="sub"><?= $isF ? 'Folder' : h(human_size($it['size'])) . ' · ' . date('d M Y', $it['created']) ?></div>
+                <div class="sub"><?php
+                    if ($q !== '') echo h(path_label($meta, $it['parent']));
+                    else echo $isF ? 'Folder' : h(human_size($it['size'])) . ' · ' . date('d M Y', $it['created']);
+                ?></div>
             </div>
             <div class="acts">
-                <?php if (!$isF): ?><a href="<?= h($dlUrl) ?>">⬇</a><?php endif; ?>
-                <button onclick="renameItem('<?= h($it['id']) ?>', this.dataset.n)" data-n="<?= h($it['name']) ?>">✏️</button>
-                <button class="del" onclick="delItem('<?= h($it['id']) ?>', <?= $isF ? 'true' : 'false' ?>)">🗑</button>
+                <?php if (!$isF): ?><a href="<?= h($dlUrl) ?>" title="Download">⬇</a><?php endif; ?>
+                <button title="Rename" onclick="renameItem('<?= h($it['id']) ?>', this.dataset.n)" data-n="<?= h($it['name']) ?>">✏️</button>
+                <button title="Move" onclick="openMove(['<?= h($it['id']) ?>'])">↪</button>
+                <?php if (!$isF): ?><button title="Copy link" onclick="copyLink('<?= h($it['id']) ?>')">🔗</button><?php endif; ?>
+                <button class="del" title="Delete" onclick="delItems(['<?= h($it['id']) ?>'], <?= $isF ? 'true' : 'false' ?>)">🗑</button>
             </div>
         </div>
     <?php endforeach; ?>
@@ -386,27 +543,53 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
     <?php endif; ?>
 </main>
 
-<div id="drop">Files yahan chhod do</div>
+<div id="drop">Files ya folder yahan chhod do</div>
+<div id="toast"></div>
 
 <div id="up">
     <div class="hd"><span>Uploading…</span><span id="upclose" style="cursor:pointer;display:none" onclick="location.reload()">✕</span></div>
     <div class="bd">
         <div id="overall"></div>
+        <div id="eta"></div>
         <div class="bar" id="obar"><i></i></div>
         <div id="rows"></div>
     </div>
 </div>
 
 <div id="modal">
-    <div class="top"><b id="mname"></b><a id="mdl" href="#">⬇ Download</a><button onclick="closeModal()">✕ Close</button></div>
+    <div class="top">
+        <b id="mname"></b><span id="cnt"></span>
+        <button onclick="copyLink(curId)">🔗 Copy link</button>
+        <a id="mdl" href="#">⬇ Download</a>
+        <button onclick="closeModal()">✕ Close</button>
+    </div>
+    <button class="nav" id="prev" onclick="nav(-1)">‹</button>
+    <button class="nav" id="next" onclick="nav(1)">›</button>
     <div id="stage"></div>
+</div>
+
+<div id="mv">
+    <div class="box">
+        <div class="hd">Kahan move karna hai?</div>
+        <div class="lst" id="mvlist"></div>
+        <div class="ft"><button class="btn sm" onclick="closeMove()">Cancel</button></div>
+    </div>
 </div>
 
 <script>
 var PARENT = <?= json_encode($cur) ?>;
+var FOLDERS = <?= json_encode($allFolders) ?>;
 var CHUNK = 1024 * 1024; // 1MB chunks => bade files bhi PHP limit ke bina upload honge
 
-/* ----- folder / rename / delete ----- */
+function toast(msg) {
+    var t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.display = 'block';
+    clearTimeout(toast.t);
+    toast.t = setTimeout(function () { t.style.display = 'none'; }, 2000);
+}
+
+/* ----- basic actions ----- */
 function post(action, data) {
     var fd = new FormData();
     for (var k in data) fd.append(k, data[k]);
@@ -422,37 +605,204 @@ function renameItem(id, old) {
     if (!n || n === old) return;
     post('rename', {id: id, name: n}).then(function (r) { r.ok ? location.reload() : alert(r.error); });
 }
-function delItem(id, isFolder) {
-    if (!confirm(isFolder ? 'Folder aur uske andar ki sab files delete ho jayengi. Pakka?' : 'Yeh file delete karni hai?')) return;
-    post('delete', {id: id}).then(function () { location.reload(); });
+function delItems(ids, hasFolder) {
+    var msg = hasFolder ? 'Folder aur uske andar ki sab files delete ho jayengi. Pakka?'
+                        : (ids.length > 1 ? ids.length + ' files delete karni hain?' : 'Yeh file delete karni hai?');
+    if (!confirm(msg)) return;
+    post('delete', {ids: JSON.stringify(ids)}).then(function () { location.reload(); });
+}
+function copyLink(id) {
+    var url = location.origin + location.pathname + '?a=view&id=' + id;
+    var done = function () { toast('Link copy ho gaya ✓'); };
+    if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(url).then(done, function () { prompt('Link copy karo:', url); });
+    } else {
+        var ta = document.createElement('textarea');
+        ta.value = url; document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) { prompt('Link copy karo:', url); }
+        ta.remove();
+    }
 }
 
-/* ----- preview ----- */
+/* ----- list / grid view ----- */
+function applyView(v) {
+    var g = document.getElementById('grid');
+    if (g) g.classList.toggle('list', v === 'list');
+    document.getElementById('viewbtn').textContent = v === 'list' ? '▦ Grid view' : '☰ List view';
+}
+function toggleView() {
+    var v = 'grid';
+    try { v = localStorage.getItem('md_view') === 'list' ? 'grid' : 'list'; localStorage.setItem('md_view', v); } catch (e) { v = (document.getElementById('grid') || {classList: {contains: function () { return false; }}}).classList.contains('list') ? 'grid' : 'list'; }
+    applyView(v);
+}
+(function () { var v = 'grid'; try { v = localStorage.getItem('md_view') || 'grid'; } catch (e) {} applyView(v); })();
+
+/* ----- multi select ----- */
+function pickedCards() { return Array.prototype.slice.call(document.querySelectorAll('.card.picked')); }
+function selChanged() {
+    var cards = document.querySelectorAll('.card');
+    for (var i = 0; i < cards.length; i++) cards[i].classList.toggle('picked', cards[i].querySelector('.sel').checked);
+    var n = pickedCards().length;
+    document.getElementById('selbar').style.display = n ? 'flex' : 'none';
+    document.getElementById('selcnt').textContent = n + ' selected';
+    document.body.classList.toggle('selmode', n > 0);
+}
+function selAll() {
+    var boxes = document.querySelectorAll('.card .sel');
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = true;
+    selChanged();
+}
+function clearSel() {
+    var boxes = document.querySelectorAll('.card .sel');
+    for (var i = 0; i < boxes.length; i++) boxes[i].checked = false;
+    selChanged();
+}
+function selIds() { return pickedCards().map(function (c) { return c.dataset.id; }); }
+function delSelected() {
+    var cards = pickedCards();
+    delItems(selIds(), cards.some(function (c) { return c.dataset.folder === '1'; }));
+}
+function moveSelected() { openMove(selIds()); }
+function dlSelected() {
+    var files = pickedCards().filter(function (c) { return c.dataset.folder === '0'; });
+    if (!files.length) { toast('Folder download nahi hota, sirf files select karo'); return; }
+    files.forEach(function (c, i) {
+        setTimeout(function () {
+            var a = document.createElement('a');
+            a.href = '?a=download&id=' + c.dataset.id;
+            document.body.appendChild(a); a.click(); a.remove();
+        }, i * 500);
+    });
+    toast(files.length + ' file download ho rahi hain (browser permission maange to Allow karo)');
+}
+
+/* ----- move ----- */
+var folderById = {};
+FOLDERS.forEach(function (f) { folderById[f.id] = f; });
+function folderPath(id) {
+    var parts = [], g = 0;
+    while (id && folderById[id] && g++ < 50) { parts.unshift(folderById[id].name); id = folderById[id].parent; }
+    return 'Home' + (parts.length ? ' / ' + parts.join(' / ') : '');
+}
+function isInside(id, ancestor) { // id, ancestor ke andar (ya wahi) hai?
+    var g = 0;
+    while (id && g++ < 50) { if (id === ancestor) return true; id = folderById[id] ? folderById[id].parent : ''; }
+    return false;
+}
+var moveIds = [];
+function openMove(ids) {
+    moveIds = ids;
+    var list = document.getElementById('mvlist');
+    list.innerHTML = '';
+    var opts = [{id: '', label: '🏠 Home'}];
+    FOLDERS.forEach(function (f) {
+        var bad = ids.some(function (m) { return isInside(f.id, m); }); // khud ya apne child folder me nahi
+        if (!bad) opts.push({id: f.id, label: '📁 ' + folderPath(f.id)});
+    });
+    opts.sort(function (a, b) { return a.label.localeCompare(b.label); });
+    opts.forEach(function (o) {
+        var b = document.createElement('button');
+        b.textContent = o.label;
+        b.onclick = function () { doMove(moveIds, o.id); };
+        list.appendChild(b);
+    });
+    document.getElementById('mv').style.display = 'flex';
+}
+function closeMove() { document.getElementById('mv').style.display = 'none'; }
+function doMove(ids, dest) {
+    post('move', {ids: JSON.stringify(ids), dest: dest}).then(function (r) {
+        r.ok ? location.reload() : alert(r.error);
+    });
+}
+
+/* ----- drag & drop (cards -> folder / breadcrumb) ----- */
+function isFileDrag(e) { var t = e.dataTransfer && e.dataTransfer.types; return t && Array.prototype.indexOf.call(t, 'Files') !== -1; }
+document.addEventListener('dragstart', function (e) {
+    var card = e.target.closest ? e.target.closest('.card') : null;
+    if (!card) return;
+    var ids = card.classList.contains('picked') ? selIds() : [card.dataset.id];
+    e.dataTransfer.setData('text/plain', 'minidrive:' + JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = 'move';
+});
+function dropTarget(e) { return e.target.closest ? e.target.closest('[data-drop]') : null; }
+document.addEventListener('dragover', function (e) {
+    if (isFileDrag(e)) return;
+    var t = dropTarget(e);
+    if (t) { e.preventDefault(); t.classList.add('over'); }
+});
+document.addEventListener('dragleave', function (e) {
+    var t = dropTarget(e);
+    if (t) t.classList.remove('over');
+});
+document.addEventListener('drop', function (e) {
+    if (isFileDrag(e)) return;
+    var t = dropTarget(e);
+    if (!t) return;
+    e.preventDefault();
+    t.classList.remove('over');
+    var d = e.dataTransfer.getData('text/plain') || '';
+    if (d.indexOf('minidrive:') !== 0) return;
+    var ids = JSON.parse(d.slice(10)), dest = t.getAttribute('data-drop');
+    ids = ids.filter(function (id) { return id !== dest; });
+    if (ids.length) doMove(ids, dest);
+});
+
+/* ----- preview + gallery ----- */
+var gallery = [], gi = -1, curId = '';
 function preview(el) {
-    var k = el.dataset.kind, src = el.dataset.src, st = document.getElementById('stage');
-    st.innerHTML = '';
+    gallery = Array.prototype.slice.call(document.querySelectorAll('.thumb[data-kind]'))
+        .filter(function (t) { return t.dataset.kind !== 'other'; });
+    gi = gallery.indexOf(el);
+    show();
+    document.getElementById('modal').style.display = 'flex';
+}
+function show() {
+    var el = gallery[gi], k = el.dataset.kind, src = el.dataset.src, st = document.getElementById('stage');
+    st.innerHTML = ''; // purana video/audio band
     var node;
     if (k === 'image') { node = document.createElement('img'); node.src = src; }
-    else if (k === 'video') { node = document.createElement('video'); node.src = src; node.controls = true; node.autoplay = true; node.preload = 'metadata';
-        node.onerror = function () { st.insertAdjacentHTML('beforeend', '<div style="color:#fff;padding:20px">⚠️ Yeh video browser me play nahi ho sakti (codec/format support nahi). Upar se Download karke VLC me chalao, ya H.264 .mp4 me convert karo.</div>'); }; }
+    else if (k === 'video') {
+        node = document.createElement('video'); node.src = src; node.controls = true; node.autoplay = true; node.preload = 'metadata';
+        node.onerror = function () { st.insertAdjacentHTML('beforeend', '<div style="color:#fff;padding:20px">⚠️ Yeh video browser me play nahi ho sakti (codec/format support nahi). Upar se Download karke VLC me chalao, ya H.264 .mp4 me convert karo.</div>'); };
+    }
     else if (k === 'audio') { node = document.createElement('audio'); node.src = src; node.controls = true; node.autoplay = true; }
     else { node = document.createElement('iframe'); node.src = src; }
     st.appendChild(node);
+    curId = el.dataset.id;
     document.getElementById('mname').textContent = el.dataset.name;
     document.getElementById('mdl').href = el.dataset.dl;
-    document.getElementById('modal').style.display = 'flex';
+    document.getElementById('cnt').textContent = (gi + 1) + ' / ' + gallery.length;
+    var multi = gallery.length > 1;
+    document.getElementById('prev').style.display = multi ? 'block' : 'none';
+    document.getElementById('next').style.display = multi ? 'block' : 'none';
+}
+function nav(d) {
+    if (gallery.length < 2) return;
+    gi = (gi + d + gallery.length) % gallery.length;
+    show();
 }
 function closeModal() {
-    document.getElementById('stage').innerHTML = ''; // video stream band
+    document.getElementById('stage').innerHTML = '';
     document.getElementById('modal').style.display = 'none';
 }
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+document.addEventListener('keydown', function (e) {
+    var open = document.getElementById('modal').style.display === 'flex';
+    if (e.key === 'Escape') { closeModal(); closeMove(); }
+    else if (open && e.key === 'ArrowLeft') nav(-1);
+    else if (open && e.key === 'ArrowRight') nav(1);
+});
 
-/* ----- upload with progress ----- */
+/* ----- upload with progress + ETA ----- */
 function fmt(b) {
     var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0;
     while (b >= 1024 && i < 4) { b /= 1024; i++; }
     return (i ? b.toFixed(1) : b) + ' ' + u[i];
+}
+function fmtTime(sec) {
+    sec = Math.max(1, Math.round(sec));
+    if (sec < 60) return sec + ' sec';
+    if (sec < 3600) return Math.floor(sec / 60) + ' min ' + (sec % 60) + ' sec';
+    return Math.floor(sec / 3600) + ' hr ' + Math.floor(sec % 3600 / 60) + ' min';
 }
 function rid() {
     var a = new Uint8Array(12);
@@ -461,22 +811,40 @@ function rid() {
 }
 
 var queue = [], doneBytes = 0, totalBytes = 0, doneFiles = 0, failed = 0, running = false;
+var samples = [], folderCache = {};
 
+// pichhle ~8 sec ke sample se speed nikalte hain, taaki ETA kudke nahi
+function trackSpeed(cur) {
+    var now = Date.now(), last = samples[samples.length - 1];
+    if (!last || now - last.t >= 250) samples.push({t: now, b: cur});
+    while (samples.length > 2 && now - samples[0].t > 8000) samples.shift();
+}
 function setOverall(extra) {
-    var pct = totalBytes ? Math.min(100, (doneBytes + extra) / totalBytes * 100) : 100;
+    var cur = doneBytes + extra;
+    var pct = totalBytes ? Math.min(100, cur / totalBytes * 100) : 100;
+    trackSpeed(cur);
     document.getElementById('overall').textContent =
         doneFiles + ' / ' + queue.length + ' files uploaded · ' + pct.toFixed(0) + '% · baaki ' + (queue.length - doneFiles - failed) + ' file' +
         (failed ? ' · ' + failed + ' fail' : '');
     document.querySelector('#obar i').style.width = pct + '%';
+
+    var eta = document.getElementById('eta');
+    var a = samples[0], b = samples[samples.length - 1], dt = (b.t - a.t) / 1000;
+    if (cur >= totalBytes) { eta.textContent = ''; }
+    else if (samples.length < 2 || dt < 1.5 || b.b <= a.b) { eta.textContent = 'Speed/ETA calculate ho raha hai…'; }
+    else {
+        var sp = (b.b - a.b) / dt;
+        eta.textContent = fmt(sp) + '/s · baaki ~' + fmtTime((totalBytes - cur) / sp);
+    }
 }
 
-function sendChunk(file, uid, offset, row, tries) {
+function sendChunk(file, parent, uid, offset, row, tries) {
     return new Promise(function (resolve, reject) {
         var end = Math.min(offset + CHUNK, file.size);
         var fd = new FormData();
         fd.append('uid', uid);
         fd.append('name', file.name);
-        fd.append('parent', PARENT);
+        fd.append('parent', parent);
         fd.append('offset', offset);
         fd.append('total', file.size);
         if (file.size > 0) fd.append('chunk', file.slice(offset, end), 'chunk');
@@ -493,37 +861,52 @@ function sendChunk(file, uid, offset, row, tries) {
             var r = null;
             try { r = JSON.parse(xhr.responseText); } catch (x) {}
             if (xhr.status === 200 && r && r.ok) return resolve({r: r, end: end});
-            if (tries > 1 && xhr.status !== 400 && xhr.status !== 409) return resolve(sendChunk(file, uid, offset, row, tries - 1));
+            if (tries > 1 && xhr.status !== 400 && xhr.status !== 409) return resolve(sendChunk(file, parent, uid, offset, row, tries - 1));
             reject(new Error((r && r.error) || ('HTTP ' + xhr.status)));
         };
         xhr.onerror = function () {
-            if (tries > 1) return resolve(sendChunk(file, uid, offset, row, tries - 1));
+            if (tries > 1) return resolve(sendChunk(file, parent, uid, offset, row, tries - 1));
             reject(new Error('Network error'));
         };
         xhr.send(fd);
     });
 }
 
-async function uploadOne(file, row) {
-    var uid = rid(), offset = 0;
+// "a/b/c.txt" ke liye folders a, a/b banao (already ho to wahi use karo), final parent id lautao
+async function resolveParent(rel) {
+    var dirs = rel.split('/').slice(0, -1), pid = PARENT;
+    for (var i = 0; i < dirs.length; i++) {
+        var key = pid + '/' + dirs[i];
+        if (!folderCache[key]) {
+            var r = await post('mkdir', {name: dirs[i], parent: pid, ensure: 1});
+            if (!r.ok) throw new Error(r.error || 'folder fail');
+            folderCache[key] = r.id;
+        }
+        pid = folderCache[key];
+    }
+    return pid;
+}
+
+async function uploadOne(item, row) {
+    var file = item.file, parent = await resolveParent(item.rel), uid = rid(), offset = 0;
     while (true) {
-        var res = await sendChunk(file, uid, offset, row, 3);
+        var res = await sendChunk(file, parent, uid, offset, row, 3);
         offset = res.end;
         if (res.r.done) break;
         if (offset >= file.size && !res.r.done) throw new Error('Incomplete');
     }
 }
 
-function makeRow(file) {
+function makeRow(item) {
     var d = document.createElement('div');
     d.className = 'row';
     d.innerHTML = '<div class="t"><span></span><span>0%</span></div><div class="bar"><i></i></div>';
-    d.querySelector('span').textContent = file.name + ' (' + fmt(file.size) + ')';
+    d.querySelector('span').textContent = item.rel + ' (' + fmt(item.file.size) + ')';
     document.getElementById('rows').appendChild(d);
     var pctEl = d.querySelectorAll('span')[1], bar = d.querySelector('.bar'), fill = bar.querySelector('i');
     return {
         set: function (cur) {
-            var p = file.size ? cur / file.size * 100 : 100;
+            var p = item.file.size ? cur / item.file.size * 100 : 100;
             fill.style.width = p + '%';
             pctEl.textContent = p.toFixed(0) + '%';
         },
@@ -532,48 +915,79 @@ function makeRow(file) {
     };
 }
 
-async function startUpload(files) {
-    files = Array.prototype.slice.call(files);
-    if (!files.length) return;
+function plainItems(files) {
+    return Array.prototype.slice.call(files).map(function (f) { return {file: f, rel: f.webkitRelativePath || f.name}; });
+}
+
+async function startUpload(items) {
+    if (!items.length) return;
     if (running) { alert('Pehle wala upload khatam hone do.'); return; }
     running = true;
-    queue = files; doneBytes = 0; doneFiles = 0; failed = 0;
-    totalBytes = files.reduce(function (s, f) { return s + f.size; }, 0);
+    queue = items; doneBytes = 0; doneFiles = 0; failed = 0; samples = []; folderCache = {};
+    totalBytes = items.reduce(function (s, it) { return s + it.file.size; }, 0);
     document.getElementById('rows').innerHTML = '';
     document.getElementById('up').style.display = 'block';
-    var rows = files.map(makeRow);
+    var rows = items.map(makeRow);
     setOverall(0);
     window.onbeforeunload = function () { return 'Upload chal raha hai'; };
 
-    for (var i = 0; i < files.length; i++) {
+    for (var i = 0; i < items.length; i++) {
         try {
-            await uploadOne(files[i], rows[i]);
+            await uploadOne(items[i], rows[i]);
             rows[i].ok();
             doneFiles++;
         } catch (e) {
             rows[i].err(e.message);
             failed++;
         }
-        doneBytes += files[i].size;
+        doneBytes += items[i].file.size;
         setOverall(0);
     }
     window.onbeforeunload = null;
     running = false;
+    document.getElementById('eta').textContent = '';
     document.getElementById('upclose').style.display = 'inline';
     document.querySelector('#up .hd span').textContent = failed ? 'Upload complete (kuch fail)' : 'Upload complete ✓';
     if (!failed) setTimeout(function () { location.reload(); }, 800);
 }
 
-document.getElementById('pick').addEventListener('change', function () { startUpload(this.files); this.value = ''; });
+document.getElementById('pick').addEventListener('change', function () { startUpload(plainItems(this.files)); this.value = ''; });
+document.getElementById('pickdir').addEventListener('change', function () { startUpload(plainItems(this.files)); this.value = ''; });
 
-// drag & drop
+// dropped folder ko recursively padho
+function readDir(entry, path) {
+    return new Promise(function (resolve) {
+        if (entry.isFile) {
+            entry.file(function (f) { resolve([{file: f, rel: path + f.name}]); }, function () { resolve([]); });
+        } else if (entry.isDirectory) {
+            var reader = entry.createReader(), all = [];
+            (function next() {
+                reader.readEntries(function (batch) {
+                    if (!batch.length) {
+                        Promise.all(all.map(function (e) { return readDir(e, path + entry.name + '/'); }))
+                            .then(function (parts) { resolve([].concat.apply([], parts)); });
+                    } else { all = all.concat(Array.prototype.slice.call(batch)); next(); }
+                }, function () { resolve([]); });
+            })();
+        } else resolve([]);
+    });
+}
+
 var dc = 0, dz = document.getElementById('drop');
-window.addEventListener('dragenter', function (e) { e.preventDefault(); dc++; dz.style.display = 'flex'; });
-window.addEventListener('dragleave', function (e) { e.preventDefault(); if (--dc <= 0) { dc = 0; dz.style.display = 'none'; } });
-window.addEventListener('dragover', function (e) { e.preventDefault(); });
+window.addEventListener('dragenter', function (e) { if (!isFileDrag(e)) return; e.preventDefault(); dc++; dz.style.display = 'flex'; });
+window.addEventListener('dragleave', function (e) { if (!isFileDrag(e)) return; e.preventDefault(); if (--dc <= 0) { dc = 0; dz.style.display = 'none'; } });
+window.addEventListener('dragover', function (e) { if (isFileDrag(e)) e.preventDefault(); });
 window.addEventListener('drop', function (e) {
+    if (!isFileDrag(e)) return;
     e.preventDefault(); dc = 0; dz.style.display = 'none';
-    if (e.dataTransfer && e.dataTransfer.files.length) startUpload(e.dataTransfer.files);
+    var dt = e.dataTransfer, entries = [];
+    if (dt.items && dt.items.length && dt.items[0].webkitGetAsEntry) {
+        for (var i = 0; i < dt.items.length; i++) { var en = dt.items[i].webkitGetAsEntry(); if (en) entries.push(en); } // sync lena zaroori hai
+        Promise.all(entries.map(function (en) { return readDir(en, ''); }))
+            .then(function (parts) { startUpload([].concat.apply([], parts)); });
+    } else if (dt.files.length) {
+        startUpload(plainItems(dt.files));
+    }
 });
 </script>
 </body>
