@@ -11,6 +11,11 @@ define('FILES_DIR', DATA_DIR . '/files');
 define('TMP_DIR', DATA_DIR . '/tmp');
 define('META_FILE', DATA_DIR . '/meta.json');
 
+/* ---- URL se download (remote upload) settings ---- */
+define('ALLOW_REMOTE', true);           // false = feature band
+define('REMOTE_MAX_BYTES', 0);          // 0 = koi limit nahi, warna max bytes (e.g. 2*1024*1024*1024)
+define('REMOTE_ALLOW_PRIVATE', false);  // true = localhost/LAN ke URLs bhi chalenge (risky, sirf private server par)
+
 /* ---------- setup ---------- */
 foreach ([DATA_DIR, FILES_DIR, TMP_DIR] as $d) {
     if (!is_dir($d)) @mkdir($d, 0755, true);
@@ -179,8 +184,158 @@ function serve_file($it, $download) {
     exit;
 }
 
+/* ---------- remote download helpers ---------- */
+function ip_is_public($ip) {
+    if (REMOTE_ALLOW_PRIVATE) return true;
+    if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return false;
+    if (strpos($ip, ':') !== false) { // IPv6: mapped/translated/link-local/ULA block
+        return !preg_match('/^(::ffff:|64:ff9b:|fe[89ab]|f[cd])/i', $ip);
+    }
+    $l = ip2long($ip);
+    if ($l >= ip2long('100.64.0.0') && $l <= ip2long('100.127.255.255')) return false; // CGNAT
+    return true;
+}
+
+// URL ko check karo (SSRF se bachne ke liye): sirf http/https, public IP, safe ports
+function remote_check_url($url, &$why) {
+    $u = parse_url($url);
+    if (!$u || empty($u['host']) || empty($u['scheme'])) { $why = 'URL galat hai'; return null; }
+    $scheme = strtolower($u['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') { $why = 'Sirf http/https links chalenge'; return null; }
+    if (isset($u['user']) || isset($u['pass'])) { $why = 'Username/password wale URL allowed nahi'; return null; }
+    $port = $u['port'] ?? ($scheme === 'https' ? 443 : 80);
+    if (!REMOTE_ALLOW_PRIVATE && !in_array($port, [80, 443, 8080, 8443], true)) { $why = 'Port ' . $port . ' allowed nahi'; return null; }
+    $host = trim($u['host'], '[]');
+    $literal = filter_var($host, FILTER_VALIDATE_IP) !== false;
+    if ($literal) {
+        $ips = [$host];
+    } else {
+        if (preg_match('/^(0x[0-9a-f]+|\d+)(\.(0x[0-9a-f]+|\d+))*$/i', $host)) { $why = 'Host galat hai'; return null; } // decimal/hex IP tricks
+        $ips = gethostbynamel($host);
+        if (!$ips) { $why = 'Domain resolve nahi hua'; return null; }
+    }
+    foreach ($ips as $ip) {
+        if (!ip_is_public($ip)) { $why = 'Private/internal address allowed nahi'; return null; }
+    }
+    return ['scheme' => $scheme, 'host' => $host, 'port' => $port, 'ip' => $ips[0], 'literal' => $literal];
+}
+
+function abs_url($base, $loc) {
+    if (preg_match('#^https?://#i', $loc)) return $loc;
+    $u = parse_url($base);
+    $root = $u['scheme'] . '://' . $u['host'] . (isset($u['port']) ? ':' . $u['port'] : '');
+    if (strpos($loc, '//') === 0) return $u['scheme'] . ':' . $loc;
+    if ($loc[0] === '/') return $root . $loc;
+    return $root . rtrim(dirname($u['path'] ?? '/'), '/') . '/' . $loc;
+}
+
+function name_from_headers($cd, $url) {
+    $n = '';
+    if (preg_match("/filename\\*\\s*=\\s*UTF-8''([^;]+)/i", $cd, $m)) $n = rawurldecode(trim($m[1], ' "'));
+    elseif (preg_match('/filename\s*=\s*"?([^";]+)"?/i', $cd, $m)) $n = trim($m[1]);
+    if ($n === '') $n = rawurldecode(basename((string)parse_url($url, PHP_URL_PATH)));
+    $n = clean_name(basename(str_replace('\\', '/', $n)));
+    return $n === '' ? 'download' : $n;
+}
+
+// URL se file tmp me utaro. Redirects khud follow karte hain taaki har hop par IP check ho sake.
+function remote_fetch($url, $job) {
+    $jobFile = TMP_DIR . '/job_' . $job . '.json';
+    $cancel = TMP_DIR . '/job_' . $job . '.cancel';
+    $part = TMP_DIR . '/' . $job . '.part';
+    $fail = function ($msg) use ($part) { @unlink($part); return ['err' => $msg]; };
+
+    for ($hop = 0; $hop <= 5; $hop++) {
+        $chk = remote_check_url($url, $why);
+        if (!$chk) return $fail($why);
+
+        $st = ['status' => 0, 'loc' => '', 'len' => 0, 'cd' => ''];
+        $out = null;
+        $written = 0;
+        $lastT = 0;
+
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_LOW_SPEED_LIMIT => 1024,   // 60 sec tak 1KB/s se kam => stuck maan ke band
+            CURLOPT_LOW_SPEED_TIME => 60,
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (MiniDrive)',
+            CURLOPT_PROXY => '',               // env proxy ignore, hamari checked IP par hi jao
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_NOPROGRESS => false,
+            CURLOPT_HEADERFUNCTION => function ($c, $line) use (&$st) {
+                $t = trim($line);
+                if (stripos($t, 'HTTP/') === 0) {
+                    preg_match('/\s(\d{3})/', $t, $m);
+                    $st = ['status' => (int)($m[1] ?? 0), 'loc' => '', 'len' => 0, 'cd' => ''];
+                } elseif (stripos($t, 'location:') === 0) $st['loc'] = trim(substr($t, 9));
+                elseif (stripos($t, 'content-length:') === 0) $st['len'] = (int)trim(substr($t, 15));
+                elseif (stripos($t, 'content-disposition:') === 0) $st['cd'] = trim(substr($t, 20));
+                return strlen($line);
+            },
+            CURLOPT_WRITEFUNCTION => function ($c, $data) use (&$st, &$out, &$written, $part) {
+                if ($st['status'] !== 200) return strlen($data); // redirect/error body ignore
+                if ($out === null) $out = fopen($part, 'wb');
+                $n = fwrite($out, $data);
+                $written += $n;
+                if (REMOTE_MAX_BYTES && $written > REMOTE_MAX_BYTES) return 0;
+                return $n === strlen($data) ? $n : 0;
+            },
+            CURLOPT_PROGRESSFUNCTION => function ($c, $dt, $dn) use (&$st, &$written, &$lastT, $jobFile, $cancel) {
+                $now = microtime(true);
+                if ($now - $lastT < 0.4) return 0;
+                $lastT = $now;
+                clearstatcache(true, $cancel);
+                if (file_exists($cancel)) return 1; // user ne cancel dabaya
+                if ($st['status'] === 200) {
+                    @file_put_contents($jobFile, json_encode(['state' => 'downloading', 'done' => $written,
+                        'total' => $st['len'] ?: (int)$dt]), LOCK_EX);
+                }
+                return 0;
+            },
+        ]);
+        if (!$chk['literal']) curl_setopt($ch, CURLOPT_RESOLVE, [$chk['host'] . ':' . $chk['port'] . ':' . $chk['ip']]);
+
+        curl_exec($ch);
+        $errno = curl_errno($ch);
+        $cerr = curl_error($ch);
+        curl_close($ch);
+        if ($out) fclose($out);
+
+        clearstatcache(true, $cancel);
+        if (file_exists($cancel)) return $fail('Download cancel kiya');
+        if ($errno) {
+            if (REMOTE_MAX_BYTES && $written > REMOTE_MAX_BYTES) return $fail('File size limit se badi hai');
+            return $fail('Download fail: ' . $cerr);
+        }
+        if ($st['status'] >= 300 && $st['status'] < 400 && $st['loc'] !== '') {
+            $url = abs_url($url, $st['loc']);
+            @unlink($part);
+            continue;
+        }
+        if ($st['status'] !== 200) return $fail('Server ne HTTP ' . $st['status'] . ' diya');
+        if ($out === null) file_put_contents($part, ''); // 0 byte file
+        return ['part' => $part, 'size' => $written, 'cd' => $st['cd'], 'url' => $url];
+    }
+    return $fail('Bahut zyada redirects');
+}
+
 /* ---------- actions ---------- */
 $a = $_GET['a'] ?? '';
+
+// direct URL: index.php/f/<id>/<filename>  (filename sirf dikhane ke liye, file id se milti hai)
+$pi = $_SERVER['PATH_INFO'] ?? '';
+if ($pi === '' && isset($_SERVER['REQUEST_URI'], $_SERVER['SCRIPT_NAME'])) {
+    $ru = (string)parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+    if (strpos($ru, $_SERVER['SCRIPT_NAME'] . '/') === 0) $pi = substr($ru, strlen($_SERVER['SCRIPT_NAME']));
+}
+if (preg_match('#^/f/([a-f0-9]{16})(/|$)#', $pi, $pm)) { $a = 'view'; $_GET['id'] = $pm[1]; }
+if ($a === 'view' && isset($_GET['dl'])) $a = 'download'; // ?dl=1 lagao to download hogi
+
+function direct_url($it) {
+    return $_SERVER['SCRIPT_NAME'] . '/f/' . $it['id'] . '/' . rawurlencode($it['name']);
+}
 $isPost = $_SERVER['REQUEST_METHOD'] === 'POST';
 
 if ($a === 'view' || $a === 'download') {
@@ -303,6 +458,56 @@ if ($a === 'move' && $isPost) {
     $err ? json_out(['ok' => false, 'error' => $err], 400) : json_out(['ok' => true]);
 }
 
+// URL se server par direct download. Request tab tak chalti hai jab tak download poora na ho;
+// progress alag request (remote_status) se poll hota hai.
+if ($a === 'remote' && $isPost) {
+    if (!ALLOW_REMOTE) json_out(['ok' => false, 'error' => 'Yeh feature band hai'], 403);
+    if (!function_exists('curl_init')) json_out(['ok' => false, 'error' => 'Server par PHP cURL extension nahi hai'], 500);
+    $job = $_POST['job'] ?? '';
+    if (!preg_match('/^[a-f0-9]{16,32}$/', $job)) json_out(['ok' => false, 'error' => 'bad job'], 400);
+    $url = trim((string)($_POST['url'] ?? ''));
+    $parent = $_POST['parent'] ?? '';
+    $m = meta_read();
+    if ($parent !== '' && (!isset($m[$parent]) || $m[$parent]['type'] !== 'folder')) {
+        json_out(['ok' => false, 'error' => 'folder nahi mila'], 400);
+    }
+    ignore_user_abort(true); // tab band ho jaye tab bhi download poora ho
+    @set_time_limit(0);
+    $jobFile = TMP_DIR . '/job_' . $job . '.json';
+    @file_put_contents($jobFile, json_encode(['state' => 'connecting', 'done' => 0, 'total' => 0]));
+
+    $res = remote_fetch($url, $job);
+    @unlink($jobFile);
+    @unlink(TMP_DIR . '/job_' . $job . '.cancel');
+    if (isset($res['err'])) json_out(['ok' => false, 'error' => $res['err']], 400);
+
+    $name = clean_name($_POST['name'] ?? '');
+    if ($name === '') $name = name_from_headers($res['cd'], $res['url']);
+    $id = bin2hex(random_bytes(8));
+    rename($res['part'], FILES_DIR . '/' . $id);
+    $size = filesize(FILES_DIR . '/' . $id);
+    $mime = get_mime($name);
+    meta_update(function (&$mm) use ($id, $name, $parent, $size, $mime) {
+        $mm[$id] = ['id' => $id, 'type' => 'file', 'name' => $name, 'parent' => $parent,
+                    'size' => $size, 'mime' => $mime, 'created' => time()];
+    });
+    json_out(['ok' => true, 'id' => $id, 'name' => $name]);
+}
+
+if ($a === 'remote_status') {
+    $job = $_GET['job'] ?? '';
+    if (!preg_match('/^[a-f0-9]{16,32}$/', $job)) json_out(['state' => 'none'], 400);
+    $f = TMP_DIR . '/job_' . $job . '.json';
+    $d = is_file($f) ? json_decode((string)@file_get_contents($f), true) : null;
+    json_out(is_array($d) ? $d : ['state' => 'connecting', 'done' => 0, 'total' => 0]);
+}
+
+if ($a === 'remote_cancel' && $isPost) {
+    $job = $_POST['job'] ?? '';
+    if (preg_match('/^[a-f0-9]{16,32}$/', $job)) @file_put_contents(TMP_DIR . '/job_' . $job . '.cancel', '1');
+    json_out(['ok' => true]);
+}
+
 /* ---------- page ---------- */
 $meta = meta_read();
 $cur = $_GET['f'] ?? '';
@@ -399,8 +604,8 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
 .info{padding:8px 10px;font-size:13px;min-width:0;flex:1}
 .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sub{color:#7a8396;font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.acts{display:flex;gap:4px;padding:0 8px 8px}
-.acts a,.acts button{flex:1;font-size:12px;padding:5px 0;border:1px solid #e3e6ec;border-radius:6px;background:#fff;color:#1f2430;text-decoration:none;text-align:center;cursor:pointer}
+.acts{display:flex;gap:3px;padding:0 8px 8px}
+.acts a,.acts button{flex:1;font-size:12px;padding:5px 0;min-width:0;border:1px solid #e3e6ec;border-radius:6px;background:#fff;color:#1f2430;text-decoration:none;text-align:center;cursor:pointer}
 .acts a:hover,.acts button:hover{background:#eef1f6}
 .acts .del:hover{background:#fee2e2;border-color:#fca5a5}
 /* list view */
@@ -408,10 +613,10 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
 .grid.list .card{flex-direction:row;align-items:center}
 .grid.list .thumb{width:64px;height:56px;flex:none;font-size:26px}
 .grid.list .info{padding:6px 12px}
-.grid.list .acts{padding:0 10px 0 0;width:210px;flex:none}
+.grid.list .acts{padding:0 10px 0 0;width:260px;flex:none}
 .grid.list .card .sel{top:50%;transform:translateY(-50%);left:6px}
 .empty{text-align:center;color:#7a8396;padding:60px 0}
-#drop{display:none;position:fixed;inset:0;background:rgba(37,99,235,.12);border:3px dashed #2563eb;z-index:50;align-items:center;justify-content:center;font-size:24px;color:#1d4fd0;pointer-events:none}
+#drop{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(37,99,235,.12);border:3px dashed #2563eb;z-index:50;align-items:center;justify-content:center;font-size:24px;color:#1d4fd0;pointer-events:none}
 /* upload panel */
 #up{position:fixed;right:16px;bottom:16px;width:380px;max-width:calc(100vw - 32px);background:#fff;border:1px solid #cfd5df;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.15);display:none;z-index:60}
 #up .hd{padding:10px 14px;border-bottom:1px solid #e3e6ec;font-weight:600;font-size:14px;display:flex;justify-content:space-between}
@@ -425,8 +630,9 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
 #overall{font-size:13px;margin-bottom:2px}
 #eta{font-size:12px;color:#5b6475;margin-bottom:6px}
 /* preview modal */
-#modal{display:none;position:fixed;inset:0;background:rgba(10,12,18,.9);z-index:100;flex-direction:column}
-#modal .top{display:flex;align-items:center;gap:10px;padding:10px 16px;color:#fff}
+#modal{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:#0b0d12;z-index:100;flex-direction:column;width:100%;height:100%}
+#modal .top{display:flex;align-items:center;padding:10px 16px;color:#fff}
+#modal .top>*{margin-left:10px}#modal .top>b{margin-left:0}
 #modal .top b{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #modal .top a,#modal .top button{color:#fff;border:1px solid #ffffff55;background:transparent;border-radius:8px;padding:6px 12px;text-decoration:none;cursor:pointer;font-size:14px}
 #stage{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 64px 16px;min-height:0}
@@ -436,15 +642,33 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
 .nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:64px;border:0;border-radius:10px;background:#ffffff22;color:#fff;font-size:28px;cursor:pointer}
 .nav:hover{background:#ffffff44}
 #prev{left:8px}#next{right:8px}
+@media (max-width:640px){
+ #modal .top{flex-wrap:wrap;padding:8px 10px}
+ #modal .top>b{flex:1 1 100%;margin-bottom:6px}
+ #modal .top>*{margin-left:0;margin-right:6px}
+ #modal .top a,#modal .top button{padding:5px 8px;font-size:13px}
+ #stage{padding:0 8px 8px}
+ .nav{width:34px;height:52px;font-size:22px;opacity:.8}
+ #prev{left:2px}#next{right:2px}
+}
 #cnt{color:#ffffffaa;font-size:13px}
 /* move modal */
-#mv{display:none;position:fixed;inset:0;background:rgba(10,12,18,.5);z-index:110;align-items:center;justify-content:center}
+#mv{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(10,12,18,.5);z-index:110;align-items:center;justify-content:center}
 #mv .box{background:#fff;border-radius:12px;width:420px;max-width:calc(100vw - 32px);max-height:80vh;display:flex;flex-direction:column}
 #mv .hd{padding:12px 16px;border-bottom:1px solid #e3e6ec;font-weight:600}
 #mv .lst{overflow:auto;padding:6px}
 #mv .lst button{display:block;width:100%;text-align:left;border:0;background:none;padding:9px 12px;border-radius:8px;font-size:14px;cursor:pointer}
 #mv .lst button:hover{background:#eef1f6}
 #mv .ft{padding:10px 16px;border-top:1px solid #e3e6ec;text-align:right}
+#rm{display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(10,12,18,.5);z-index:110;align-items:center;justify-content:center}
+#rm .box{background:#fff;border-radius:12px;width:460px;max-width:calc(100vw - 32px)}
+#rm .hd{padding:12px 16px;border-bottom:1px solid #e3e6ec;font-weight:600}
+#rm .bdy{padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+#rm .bdy input{width:100%;border:1px solid #cfd5df;border-radius:8px;padding:9px 10px;font-size:14px}
+#rm .ft{padding:10px 16px;border-top:1px solid #e3e6ec;text-align:right;display:flex;gap:8px;justify-content:flex-end}
+#rmtxt{font-size:13px}#rmeta{font-size:12px;color:#5b6475;margin:2px 0 6px}
+#rmerr{color:#b91c1c;font-size:13px;display:none}
+#rm .hint{font-size:12px;color:#7a8396}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2430;color:#fff;padding:9px 16px;border-radius:8px;font-size:14px;display:none;z-index:200}
 </style>
 </head>
@@ -455,6 +679,7 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
     <button class="btn" onclick="newFolder()">＋ New Folder</button>
     <button class="btn pri" onclick="document.getElementById('pick').click()">⬆ Upload Files</button>
     <button class="btn" onclick="document.getElementById('pickdir').click()">⬆ Upload Folder</button>
+    <?php if (ALLOW_REMOTE): ?><button class="btn" onclick="openRemote()">🔗 Upload from URL</button><?php endif; ?>
     <input type="file" id="pick" multiple hidden>
     <input type="file" id="pickdir" webkitdirectory multiple hidden>
     <span class="sp"></span>
@@ -515,7 +740,7 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
                 <a class="thumb" draggable="false" href="<?= h(url_with(['f' => $it['id'], 'q' => ''])) ?>"><?= $icons['folder'] ?></a>
             <?php else: ?>
                 <div class="thumb <?= $kind === 'video' ? 'v' : '' ?>" <?= $kind !== 'other' ? 'onclick="preview(this)"' : '' ?>
-                     data-id="<?= h($it['id']) ?>" data-kind="<?= h($kind) ?>" data-src="<?= h($viewUrl) ?>" data-dl="<?= h($dlUrl) ?>" data-name="<?= h($it['name']) ?>">
+                     data-id="<?= h($it['id']) ?>" data-direct="<?= h(direct_url($it)) ?>" data-kind="<?= h($kind) ?>" data-src="<?= h($viewUrl) ?>" data-dl="<?= h($dlUrl) ?>" data-name="<?= h($it['name']) ?>">
                     <?php if ($kind === 'image'): ?>
                         <img src="<?= h($viewUrl) ?>" loading="lazy" alt="" draggable="false">
                     <?php elseif ($kind === 'video'): ?>
@@ -534,7 +759,10 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
                 <?php if (!$isF): ?><a href="<?= h($dlUrl) ?>" title="Download">⬇</a><?php endif; ?>
                 <button title="Rename" onclick="renameItem('<?= h($it['id']) ?>', this.dataset.n)" data-n="<?= h($it['name']) ?>">✏️</button>
                 <button title="Move" onclick="openMove(['<?= h($it['id']) ?>'])">↪</button>
-                <?php if (!$isF): ?><button title="Copy link" onclick="copyLink('<?= h($it['id']) ?>')">🔗</button><?php endif; ?>
+                <?php if (!$isF): ?>
+                    <button title="Direct link copy karo" data-u="<?= h(direct_url($it)) ?>" onclick="copyLink(this.dataset.u)">🔗</button>
+                    <a href="<?= h(direct_url($it)) ?>" target="_blank" rel="noopener" title="Direct URL par kholo">🌐</a>
+                <?php endif; ?>
                 <button class="del" title="Delete" onclick="delItems(['<?= h($it['id']) ?>'], <?= $isF ? 'true' : 'false' ?>)">🗑</button>
             </div>
         </div>
@@ -559,13 +787,35 @@ main{max-width:1100px;margin:0 auto;padding:18px 20px 80px}
 <div id="modal">
     <div class="top">
         <b id="mname"></b><span id="cnt"></span>
-        <button onclick="copyLink(curId)">🔗 Copy link</button>
+        <button onclick="copyLink(curDirect)">🔗 Copy link</button>
+        <a id="mopen" href="#" target="_blank" rel="noopener">🌐 Direct URL</a>
         <a id="mdl" href="#">⬇ Download</a>
         <button onclick="closeModal()">✕ Close</button>
     </div>
     <button class="nav" id="prev" onclick="nav(-1)">‹</button>
     <button class="nav" id="next" onclick="nav(1)">›</button>
     <div id="stage"></div>
+</div>
+
+<div id="rm">
+    <div class="box">
+        <div class="hd">🔗 Link se seedha server par download</div>
+        <div class="bdy">
+            <input type="url" id="rmurl" placeholder="https://example.com/video.mp4">
+            <input type="text" id="rmname" placeholder="File ka naam (optional)">
+            <div class="hint">File aapke computer se nahi, seedha server se download hogi — to net tez/slow hone se farak nahi padta.</div>
+            <div id="rmprog" style="display:none">
+                <div id="rmtxt"></div>
+                <div id="rmeta"></div>
+                <div class="bar"><i id="rmfill"></i></div>
+            </div>
+            <div id="rmerr"></div>
+        </div>
+        <div class="ft">
+            <button class="btn sm" id="rmbtn2" onclick="rmSecond()">Close</button>
+            <button class="btn pri sm" id="rmgo" onclick="startRemote()">Download start</button>
+        </div>
+    </div>
 </div>
 
 <div id="mv">
@@ -611,8 +861,8 @@ function delItems(ids, hasFolder) {
     if (!confirm(msg)) return;
     post('delete', {ids: JSON.stringify(ids)}).then(function () { location.reload(); });
 }
-function copyLink(id) {
-    var url = location.origin + location.pathname + '?a=view&id=' + id;
+function copyLink(path) {
+    var url = /^https?:/i.test(path) ? path : location.origin + path; // e.g. https://domain.com/index.php/f/ID/movie.mp4
     var done = function () { toast('Link copy ho gaya ✓'); };
     if (navigator.clipboard && window.isSecureContext) {
         navigator.clipboard.writeText(url).then(done, function () { prompt('Link copy karo:', url); });
@@ -622,6 +872,77 @@ function copyLink(id) {
         try { document.execCommand('copy'); done(); } catch (e) { prompt('Link copy karo:', url); }
         ta.remove();
     }
+}
+
+/* ----- URL se download ----- */
+var rmRunning = false, rmJob = '', rmTimer = null, rmSamples = [];
+function openRemote() {
+    document.getElementById('rm').style.display = 'flex';
+    document.getElementById('rmurl').focus();
+}
+function closeRemote() {
+    if (rmRunning) return;
+    document.getElementById('rm').style.display = 'none';
+}
+function rmSecond() {
+    if (!rmRunning) return closeRemote();
+    post('remote_cancel', {job: rmJob});
+    document.getElementById('rmtxt').textContent = 'Cancel ho raha hai…';
+}
+function rmErr(msg) {
+    var e = document.getElementById('rmerr');
+    e.textContent = msg;
+    e.style.display = msg ? 'block' : 'none';
+}
+function rmStop() {
+    rmRunning = false;
+    clearInterval(rmTimer);
+    document.getElementById('rmgo').disabled = false;
+    document.getElementById('rmbtn2').textContent = 'Close';
+}
+function pollRemote() {
+    fetch('?a=remote_status&job=' + rmJob).then(function (r) { return r.json(); }).then(function (d) {
+        if (!rmRunning) return;
+        var txt = document.getElementById('rmtxt'), eta = document.getElementById('rmeta'), fill = document.getElementById('rmfill');
+        if (d.state !== 'downloading') { txt.textContent = 'Server connect ho raha hai…'; return; }
+        var now = Date.now();
+        rmSamples.push({t: now, b: d.done});
+        while (rmSamples.length > 2 && now - rmSamples[0].t > 8000) rmSamples.shift();
+        var a = rmSamples[0], b = rmSamples[rmSamples.length - 1], dt = (b.t - a.t) / 1000;
+        var sp = (dt >= 1.5 && b.b > a.b) ? (b.b - a.b) / dt : 0;
+        if (d.total > 0) {
+            var pct = Math.min(100, d.done / d.total * 100);
+            fill.style.width = pct + '%';
+            txt.textContent = fmt(d.done) + ' / ' + fmt(d.total) + ' · ' + pct.toFixed(0) + '%';
+            eta.textContent = sp ? fmt(sp) + '/s · baaki ~' + fmtTime((d.total - d.done) / sp) : 'Speed/ETA calculate ho raha hai…';
+        } else {
+            fill.style.width = '0';
+            txt.textContent = fmt(d.done) + ' download hua (total size pata nahi)';
+            eta.textContent = sp ? fmt(sp) + '/s' : '';
+        }
+    }).catch(function () {});
+}
+function startRemote() {
+    var url = document.getElementById('rmurl').value.trim();
+    if (!/^https?:\/\//i.test(url)) { rmErr('http:// ya https:// se shuru hone wala link daalo'); return; }
+    rmErr('');
+    rmJob = rid(); rmRunning = true; rmSamples = [];
+    document.getElementById('rmprog').style.display = 'block';
+    document.getElementById('rmtxt').textContent = 'Server connect ho raha hai…';
+    document.getElementById('rmeta').textContent = '';
+    document.getElementById('rmfill').style.width = '0';
+    document.getElementById('rmgo').disabled = true;
+    document.getElementById('rmbtn2').textContent = 'Cancel';
+    rmTimer = setInterval(pollRemote, 700);
+    post('remote', {url: url, name: document.getElementById('rmname').value, parent: PARENT, job: rmJob}).then(function (r) {
+        rmStop();
+        if (r.ok) { toast('Download complete ✓'); setTimeout(function () { location.reload(); }, 600); }
+        else { document.getElementById('rmprog').style.display = 'none'; rmErr(r.error || 'Fail ho gaya'); }
+    }).catch(function () {
+        rmStop();
+        document.getElementById('rmprog').style.display = 'none';
+        rmErr('Server se response nahi aaya (timeout ho sakta hai). Page reload karke check karo, file aa gayi ho sakti hai.');
+    });
 }
 
 /* ----- list / grid view ----- */
@@ -748,7 +1069,7 @@ document.addEventListener('drop', function (e) {
 });
 
 /* ----- preview + gallery ----- */
-var gallery = [], gi = -1, curId = '';
+var gallery = [], gi = -1, curId = '', curDirect = '';
 function preview(el) {
     gallery = Array.prototype.slice.call(document.querySelectorAll('.thumb[data-kind]'))
         .filter(function (t) { return t.dataset.kind !== 'other'; });
@@ -769,6 +1090,8 @@ function show() {
     else { node = document.createElement('iframe'); node.src = src; }
     st.appendChild(node);
     curId = el.dataset.id;
+    curDirect = el.dataset.direct;
+    document.getElementById('mopen').href = curDirect;
     document.getElementById('mname').textContent = el.dataset.name;
     document.getElementById('mdl').href = el.dataset.dl;
     document.getElementById('cnt').textContent = (gi + 1) + ' / ' + gallery.length;
@@ -787,7 +1110,7 @@ function closeModal() {
 }
 document.addEventListener('keydown', function (e) {
     var open = document.getElementById('modal').style.display === 'flex';
-    if (e.key === 'Escape') { closeModal(); closeMove(); }
+    if (e.key === 'Escape') { closeModal(); closeMove(); closeRemote(); }
     else if (open && e.key === 'ArrowLeft') nav(-1);
     else if (open && e.key === 'ArrowRight') nav(1);
 });
